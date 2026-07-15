@@ -352,11 +352,13 @@ def write_raw_csv(src_text: str, out_csv: Path) -> None:
 def safe_write(path: Path, lines: list[str]) -> bool:
     """Write lines to file with retry logic for OneDrive/cloud sync issues."""
     payload = "\n".join(lines)
-    for _ in range(3):
+    for i in range(3):
         try:
             path.write_text(payload, encoding="utf-8")
             return True
-        except OSError:
+        except Exception as e:
+            if i == 2:
+                print(f"DEBUG: safe_write failed for {path}. Error: {e}")
             time.sleep(0.4)
     return False
 
@@ -385,16 +387,31 @@ def extract_month_year_from_output_lines(lines: list[str]) -> tuple[str, str]:
     return "", ""
 
 
-def build_output_lines(lines: list[str], default_month: str,
-                       default_year: str) -> list[str]:
+def extract_recall_period(lines: list[str]) -> int:
     """
-    Walk through all lines of the .as file and extract ONLY the mortality
-    section into clean CSV lines. This function handles both:
-      - Aggregate blocks  (?Mortality_new:)   → injects month/year + header
-      - Individual blocks (?Mor_individual:)  → injects month/year columns
+    Search the ?Planning: block for the parameter row and extract the recall period.
+    Returns the recall period as an integer, defaulting to 90 if not found.
+    """
+    in_plan = False
+    for line in lines:
+        lower = line.lower()
+        if "planning:" in lower:
+            in_plan = True
+            continue
+        if "training_new:" in lower or "mortality_new:" in lower or "mor_individual:" in lower:
+            in_plan = False
+        if in_plan:
+            m = re.match(r"^\s*(\d+)\s*\t\s*([\d\.]+)\s*\t\s*(\d+)\s*$", line)
+            if m:
+                return int(m.group(1))
+    return 90
 
-    All non-mortality content is passed through unchanged so the output
-    remains a complete representation of the original file.
+
+def build_output_lines(lines: list[str], default_month: str,
+                       default_year: str, recall_period: int) -> list[str]:
+    """
+    Walk through the .as file lines and extract ONLY the mortality table.
+    Prepends month, year, and recall_period columns to each row.
     """
     out: list[str] = []
     date_order = get_date_order(lines)
@@ -404,107 +421,81 @@ def build_output_lines(lines: list[str], default_month: str,
     if surv_month and surv_year:
         default_month, default_year = surv_month, surv_year
 
-    # State tracking for block parsing
-    in_individual_block   = False
-    individual_header_seen = False
-    surdate_idx = -1
-    date_idx    = -1
-    in_aggregate_block    = False
-    aggregate_header_seen = False
+    has_agg = has_aggregate_data(lines)
+    has_ind = has_individual_data(lines)
 
-    for line in lines:
-        cells = split_cells(line)
-        lower = line.lower()
+    if has_agg:
+        # Standard columns for aggregate surveys
+        headers = ["month", "year", "recall_period", "HH", "Cluster", "Team", "Total", "Births", "Deaths", "Joined", "Left", "Total_U5", "Births_U5", "Deaths_U5"]
+        out.append(row_to_csv(headers))
 
-        # --- Handle transition from aggregate to individual block ---
-        if in_aggregate_block and \
-                ("mor_individual" in lower or "mortality_individual" in lower):
-            in_aggregate_block = False
-            aggregate_header_seen = False
+        in_agg = False
+        for line in lines:
+            lower = line.lower()
+            if "mortality_new" in lower:
+                in_agg = True
+                continue
+            if in_agg and not line.strip():
+                in_agg = False
+                continue
+            if in_agg:
+                cells = split_cells(line)
+                first = cells[0].strip() if cells else ""
+                if re.fullmatch(r"\d+", first):
+                    clean_cells = [c.strip() for c in cells]
+                    clean_cells = clean_cells[:11]
+                    if len(clean_cells) < 11:
+                        clean_cells += ["0"] * (11 - len(clean_cells))
+                    out.append(row_to_csv([default_month, default_year, str(recall_period)] + clean_cells))
 
-        # --- Aggregate mortality block ---
-        if "mortality_new" in lower:
-            in_aggregate_block = True
-            aggregate_header_seen = False
-            out.append(row_to_csv(cells))
-            continue
+    elif has_ind:
+        in_ind = False
+        header_found = False
+        surdate_idx = -1
+        date_idx = -1
 
-        if in_aggregate_block and not line.strip():
-            in_aggregate_block = False
-            aggregate_header_seen = False
-            out.append(row_to_csv(cells))
-            continue
+        for line in lines:
+            lower = line.lower()
+            if "mor_individual" in lower or "mortality_individual" in lower:
+                in_ind = True
+                header_found = False
+                continue
+            if in_ind and not line.strip():
+                in_ind = False
+                continue
+            if in_ind:
+                cells = split_cells(line)
+                lowered_cells = [c.strip().lower() for c in cells]
 
-        if in_aggregate_block:
-            if not aggregate_header_seen:
-                # First data row: inject column headers
-                aggregate_header_seen = True
-                out.append(row_to_csv(["month", "year"] + cells))
-            else:
-                # Subsequent data rows: prepend month/year values
-                out.append(row_to_csv([default_month, default_year] + cells))
-            continue
+                if not header_found and ("surdate" in lowered_cells or "date" in lowered_cells):
+                    header_found = True
+                    if "surdate" in lowered_cells:
+                        surdate_idx = lowered_cells.index("surdate")
+                    else:
+                        surdate_idx = lowered_cells.index("date")
+                    date_idx = lowered_cells.index("date") if "date" in lowered_cells else -1
 
-        # --- Individual mortality options (pass through) ---
-        if "mor_individual_options" in lower:
-            out.append(row_to_csv(cells))
-            continue
+                    header_cells = [c.strip() for c in cells]
+                    if date_idx >= 0 and date_idx < len(header_cells):
+                        del header_cells[date_idx]
+                    header_cells = ["month", "year", "recall_period"] + header_cells
+                    out.append(row_to_csv(header_cells))
+                    continue
 
-        # --- Individual mortality block ---
-        if "mor_individual" in lower or "mortality_individual" in lower:
-            in_individual_block = True
-            individual_header_seen = False
-            surdate_idx = -1
-            date_idx    = -1
-            out.append(row_to_csv(cells))
-            continue
+                if header_found and len(cells) > 3:
+                    if not any(c.strip() for c in cells[1:]):
+                        continue
+                    row_cells = [c.strip() for c in cells]
+                    surdate_value = row_cells[surdate_idx] if 0 <= surdate_idx < len(row_cells) else ""
+                    row_month, row_year = parse_month_year_from_date(surdate_value, date_order)
+                    if not row_month or not row_year:
+                        row_month, row_year = default_month, default_year
 
-        if in_individual_block and not line.strip():
-            in_individual_block = False
-            individual_header_seen = False
-            surdate_idx = -1
-            date_idx    = -1
-            out.append(row_to_csv(cells))
-            continue
+                    if date_idx >= 0 and date_idx < len(row_cells):
+                        del row_cells[date_idx]
 
-        if not in_individual_block:
-            out.append(row_to_csv(cells))
-            continue
-
-        # Inside individual block: process header and data rows
-        lowered_cells = [c.strip().lower() for c in cells]
-        if not individual_header_seen and \
-                ("surdate" in lowered_cells or "date" in lowered_cells):
-            individual_header_seen = True
-            if "surdate" in lowered_cells:
-                surdate_idx = lowered_cells.index("surdate")
-            else:
-                surdate_idx = lowered_cells.index("date")
-            date_idx = lowered_cells.index("date") if "date" in lowered_cells else -1
-
-            header_cells = list(cells)
-            if date_idx >= 0 and date_idx < len(header_cells):
-                del header_cells[date_idx]
-            header_cells = ["month", "year"] + header_cells
-            out.append(row_to_csv(header_cells))
-            continue
-
-        if not individual_header_seen:
-            out.append(row_to_csv(cells))
-            continue
-
-        # Data row: parse the date and prepend month/year
-        row_cells = list(cells)
-        surdate_value = row_cells[surdate_idx] \
-            if 0 <= surdate_idx < len(row_cells) else ""
-        row_month, row_year = parse_month_year_from_date(surdate_value, date_order)
-        if not row_month or not row_year:
-            row_month, row_year = default_month, default_year
-
-        if date_idx >= 0 and date_idx < len(row_cells):
-            del row_cells[date_idx]
-        row_cells = [row_month, row_year] + row_cells
-        out.append(row_to_csv(row_cells))
+                    row_cells = [row_month, row_year, str(recall_period)] + row_cells
+                    out.append(row_to_csv(row_cells))
 
     return out
 
@@ -589,7 +580,8 @@ def main() -> None:
             issue_count += 1
 
         # --- Extract clean mortality CSV lines ---
-        out_lines = build_output_lines(lines, month, year)
+        recall_period = extract_recall_period(lines)
+        out_lines = build_output_lines(lines, month, year, recall_period)
         out_month, out_year = extract_month_year_from_output_lines(out_lines)
         if out_month and out_year:
             month, year = out_month, out_year
