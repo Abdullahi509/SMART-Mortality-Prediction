@@ -97,7 +97,7 @@ The dataset consists of anthropometric and mortality surveys conducted in Somali
 
 | Stage | Task | Status |
 | :---: | :--- | :---: |
-| **1** | Fix extraction pipeline & isolate mortality CSVs | **In Progress** |
+| **1** | Fix extraction pipeline & isolate mortality CSVs | Finished |
 | **2** | Implement household aggregation & person-time calculations | Pending |
 | **3** | Clean place/date names & merge surveys | Pending |
 | **4** | Build machine learning pipeline | Pending |
